@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Caché de descargas del generador (tools/build_apt_map.py)
+.cache/
+*.xz
+*.db
+packages.gz
+
+# Artefactos de makepkg
+/pkg/
+/src/
+*.pkg.tar.*
+*.log
+
+# Editores y SO
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

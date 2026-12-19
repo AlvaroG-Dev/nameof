@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""nameof - encuentra el paquete de Arch (pacman/AUR) a partir de un nombre
+aproximado, una descripción o un nombre de apt/Ubuntu, y muestra (o ejecuta)
+el comando de instalación."""
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, asdict, field
+from pathlib import Path
+
+AUR_RPC = "https://aur.archlinux.org/rpc/v5"
+HERE = Path(__file__).resolve().parent
+MAP_PATHS = [
+    HERE / "data" / "apt_map.json",
+    Path("/usr/share/nameof/apt_map.json"),
+]
+GEN_PATHS = [
+    HERE / "data" / "apt_generated.json",
+    Path("/usr/share/nameof/apt_generated.json"),
+]
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "nameof"
+USER_MAP = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "nameof" / "apt_map.json"
+
+
+@dataclass
+class Pkg:
+    name: str
+    source: str            # core / extra / ... / aur
+    version: str = ""
+    desc: str = ""
+    installed: bool = False
+    votes: int = 0
+    popularity: float = 0.0
+    ood: bool = False
+    score: float = 0.0
+    via: str = ""          # "apt" si viene de la traducción apt
+    command: list = field(default_factory=list)
+
+    @property
+    def is_aur(self):
+        return self.source == "aur"
+
+
+# ---------------------------------------------------------------- datos
+
+def load_map():
+    data = {}
+    for p in MAP_PATHS:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            break
+    data.setdefault("apt", {})
+    data.setdefault("synonyms", {})
+    # tabla generada de los índices reales de Ubuntu/Debian (prioridad menor)
+    data["generated"] = {}
+    for p in GEN_PATHS:
+        if p.is_file():
+            try:
+                data["generated"] = json.loads(p.read_text(encoding="utf-8")).get("apt", {})
+            except (OSError, ValueError) as e:
+                warn(f"no se pudo leer {p}: {e}")
+            break
+    if USER_MAP.is_file():
+        try:
+            user = json.loads(USER_MAP.read_text(encoding="utf-8"))
+            for k, v in user.items():
+                if isinstance(v, dict) and isinstance(data.get(k), dict):
+                    data[k].update(v)
+                else:
+                    data[k] = v
+        except (OSError, ValueError) as e:
+            warn(f"no se pudo leer {USER_MAP}: {e}")
+    return data
+
+
+def warn(msg):
+    print(f"nameof: {msg}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- apt
+
+_SUFFIXES = ("-dev", "-devel", "-bin", "-common", "-data", "-doc", "-docs", "-dbg",
+             "-headers", "-static", "-libs", "-core", "-plugin", "-server", "-client")
+_QT_BASE = {"core", "gui", "widgets", "network", "sql", "dbus", "xml", "concurrent",
+            "printsupport", "opengl", "test", "base"}
+
+
+def deb_candidates(b, src=None):
+    """Nombres Arch plausibles para el paquete deb `b` (paquete fuente `src`),
+    por orden de preferencia. Devuelve [(nombre, fuerte)]; 'débil' = no válido
+    para el AUR."""
+    src = src or b
+    out = []
+
+    def add(x, strong=True):
+        x = x.strip("-").lower()
+        if not x:
+            return
+        v1 = x.replace("+", "")
+        v2 = re.sub(r"(\d)\.0$", r"\1", v1)
+        v3 = re.sub(r"-(\d+)$", r"\1", v2)
+        for v in (x, v1, v2, v3):
+            if v and (v, strong) not in out and v not in [o[0] for o in out if o[1] == strong]:
+                out.append((v, strong))
+
+    for pat, fmt in ((r"python3?-(.+)", "python-{}"), (r"node-(.+)", "nodejs-{}"),
+                     (r"ruby-(.+)", "ruby-{}"), (r"php-(.+)", "php-{}"),
+                     (r"lib(.+)-perl", "perl-{}"), (r"r-cran-(.+)", "r-{}")):
+        m = re.fullmatch(pat, b)
+        if m:
+            add(fmt.format(m[1]))
+    m = re.fullmatch(r"fonts-(.+)", b)
+    if m:
+        add("ttf-" + m[1])
+        add("otf-" + m[1])
+    m = re.fullmatch(r"openjdk-(\d+)-(jdk|jre)(-headless)?", b)
+    if m:
+        add(f"{m[2]}{m[1]}-openjdk" + ("-headless" if m[3] else ""))
+    m = re.fullmatch(r"nvidia-(?:driver|utils|dkms|kernel-source)-\d+(?:-\w+)?", b)
+    if m:
+        add("nvidia-utils" if "utils" in b else "nvidia-open-dkms" if "dkms" in b else "nvidia-open")
+    m = (re.fullmatch(r"qt(\w+?)([56])(?:-dev(?:-tools)?)?", b)
+         or re.fullmatch(r"libqt([56])(\w+?)[56](?:a|t64)?(?:-dev)?", b))
+    if m:
+        ver, part = (m[2], m[1]) if b.startswith("qt") else (m[1], m[2])
+        add(f"qt{ver}-" + ("base" if part in _QT_BASE else part))
+    if re.fullmatch(r"libboost-[\w.\-]+?(-dev)?", b):
+        add("boost-libs" if not b.endswith("-dev") else "boost")
+    m = re.fullmatch(r"texlive-(.+)", b)
+    if m:
+        add("texlive-" + m[1].replace("-", ""))      # texlive-latex-extra -> texlive-latexextra
+    m = re.fullmatch(r"golang-(.+)-dev", b)
+    if m:
+        add(m[1].split("-", 1)[-1], strong=False)
+
+    add(b)
+    base = b
+    for _ in range(2):
+        for s in _SUFFIXES:
+            if base.endswith(s) and len(base) > len(s) + 1:
+                base = base[: -len(s)]
+                add(base)
+                break
+    base = re.sub(r"t64$", "", base)
+    add(base)
+    rt = re.sub(r"[-.]?\d+([.\-]\d+)*(a|v5)?$", "", base)     # libpng16-16 -> libpng
+    s2 = re.sub(r"-\d+([.\-]\d+)*$", "", src)                 # gcc-13 -> gcc
+    add(src)
+    add(s2)
+    add(re.sub(r"[-.]?\d+(\.\d+)*$", "", src), strong=False)   # boost1.83 -> boost
+    for x in (base, rt, s2):
+        if x.startswith("lib") and len(x) > 5:
+            add(x[3:], strong=False)                           # libfoo -> foo
+    add(rt, strong=False)
+    return out
+
+
+def _table_lookup(key, apt_map):
+    for t in ("apt", "generated"):
+        v = apt_map.get(t, {}).get(key)
+        if v:
+            return [v] if isinstance(v, str) else list(v)
+    return []
+
+
+def translate_apt(tokens, query, apt_map):
+    """Nombres Arch para un nombre de apt, SOLO con las tablas (sin red)."""
+    out = []
+    keys = [query.replace(" ", "-")]
+    # varios paquetes ("git curl vim"): solo si todos están en la tabla
+    if len(tokens) > 1 and all(_table_lookup(t, apt_map) for t in tokens):
+        keys += tokens
+    elif len(tokens) == 1:
+        keys += tokens
+    for k in keys:
+        for n in _table_lookup(k, apt_map):
+            if n not in out:
+                out.append(n)
+    return out
+
+
+def repo_names(names):
+    """Subconjunto de `names` que existe en los repos oficiales (o grupos)."""
+    names = [n for n in dict.fromkeys(names) if re.fullmatch(r"[a-z0-9@._+\-]+", n)]
+    if not names:
+        return set()
+    rx = "^(" + "|".join(rx_escape(n) for n in names) + ")$"
+    r = run(["pacman", "-Ssq", "--", rx])
+    return set(r.stdout.split())
+
+
+def parse_repology(data, name):
+    """De la respuesta de /api/v1/project/<p>: paquetes Arch equivalentes a
+    `name` (paquete deb), solo si Debian/Ubuntu confirman que `name` es uno de
+    los binarios de ese proyecto."""
+    if not isinstance(data, list):
+        return []
+    confirmed = any(p.get("repo", "").startswith(("ubuntu_", "debian_"))
+                    and name in (p.get("binnames") or [p.get("binname")]) for p in data)
+    if not confirmed:
+        return []
+    bad = re.compile(r"^(lib32-|mingw-|android-|.*-(git|svn|hg|nightly|bin-git)$)")
+    for repo in ("arch", "aur"):
+        names = []
+        for p in data:
+            if p.get("repo") == repo:
+                n = p.get("binname") or p.get("srcname")
+                if n and not bad.match(n) and n not in names:
+                    names.append(n)
+        if names:
+            return names[:2]
+    return []
+
+
+def repology_lookup(name, projects, timeout=5):
+    """Consulta Repology (con caché 30 días, positiva y negativa)."""
+    import time
+    cf = CACHE / "repology.json"
+    try:
+        cache = json.loads(cf.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    hit = cache.get(name)
+    if hit and time.time() - hit[0] < 30 * 86400:
+        return hit[1]
+    result = []
+    if sys.stderr.isatty():
+        print(f"nameof: consultando Repology por «{name}»…", file=sys.stderr)
+    for i, proj in enumerate(projects[:3]):
+        if i:
+            time.sleep(1.1)                      # límite de Repology: 1 req/s
+        try:
+            req = urllib.request.Request(
+                "https://repology.org/api/v1/project/" + urllib.parse.quote(proj, safe=""),
+                headers={"User-Agent": "nameof"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                result = parse_repology(json.load(r), name)
+        except (urllib.error.URLError, OSError, ValueError):
+            return []                            # sin red: no cachear
+        if result:
+            break
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        cache[name] = [time.time(), result]
+        cf.write_text(json.dumps(cache), encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+def dynamic_apt(token, net):
+    """Traducción cuando el nombre no está en las tablas: heurísticas
+    comprobadas contra pacman, luego AUR y por último Repology."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9+._\-]*", token):
+        return []
+    cands = [(c, s) for c, s in deb_candidates(token) if c != token]
+    if not cands:
+        return []
+    have = repo_names([c for c, _ in cands])
+    for c, _ in cands:
+        if c in have:
+            return [c]
+    if not net:
+        return []
+    strong = [c for c, s in cands if s and not re.search(r"-(git|svn|hg|nightly)$", c)]
+    try:
+        info = aur_info(strong[:6]) if strong else []
+    except (urllib.error.URLError, OSError, ValueError):
+        info = []
+    names = {p.name for p in info}
+    for c in strong:
+        if c in names:
+            return [c]
+    return repology_lookup(token, [c for c, _ in cands])
+
+
+# ---------------------------------------------------------------- pacman
+
+def run(cmd, **kw):
+    env = dict(os.environ, LC_ALL="C")
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, **kw)
+
+
+def rx_escape(s):
+    return re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", s)
+
+
+_HDR = re.compile(r"^(?P<repo>[^/\s]+)/(?P<name>\S+)\s+(?P<ver>\S+)(?P<rest>.*)$")
+
+
+def parse_pacman_ss(text):
+    pkgs, cur = [], None
+    for line in text.splitlines():
+        if line.startswith((" ", "\t")):
+            if cur is not None:
+                cur.desc = (cur.desc + " " + line.strip()).strip()
+            continue
+        m = _HDR.match(line)
+        if not m:
+            continue
+        cur = Pkg(m["name"], m["repo"], m["ver"], installed="[installed" in m["rest"])
+        pkgs.append(cur)
+    return pkgs
+
+
+def pacman_search(terms):
+    if not terms:
+        return []
+    r = run(["pacman", "-Ss", "--", *[rx_escape(t) for t in terms]])
+    return parse_pacman_ss(r.stdout)
+
+
+def installed_set():
+    r = run(["pacman", "-Qq"])
+    return set(r.stdout.split())
+
+
+def detect_helper():
+    for h in ("paru", "yay"):
+        if shutil.which(h):
+            return h
+    return None
+
+
+# ---------------------------------------------------------------- AUR
+
+def parse_aur(data):
+    pkgs = []
+    for it in data.get("results", []) if isinstance(data, dict) else []:
+        pkgs.append(Pkg(
+            it.get("Name", ""), "aur", it.get("Version", ""),
+            it.get("Description") or "", votes=it.get("NumVotes", 0),
+            popularity=float(it.get("Popularity", 0) or 0),
+            ood=bool(it.get("OutOfDate"))))
+    return pkgs
+
+
+def aur_get(path, params=()):
+    url = f"{AUR_RPC}/{path}" + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={"User-Agent": "nameof"})
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        return json.load(resp)
+
+
+def aur_search(term):
+    return parse_aur(aur_get("search/" + urllib.parse.quote(term, safe=""),
+                             [("by", "name-desc")]))
+
+
+def aur_info(names):
+    if not names:
+        return []
+    return parse_aur(aur_get("info", [("arg[]", n) for n in names]))
+
+
+# ---------------------------------------------------------------- ranking
+
+def alternatives(tokens, synonyms):
+    return [{t, synonyms[t]} if t in synonyms else {t} for t in tokens]
+
+
+def score(p, joined, alts, apt_cands):
+    n, d = p.name.lower(), p.desc.lower()
+    if n in apt_cands:
+        s = 120.0 - apt_cands.index(n)
+        p.via = "apt" if n != joined else ""
+    elif n == joined:
+        s = 100.0
+    elif n.startswith(joined):
+        s = 80.0
+    elif joined in n:
+        s = 60.0
+    else:
+        s = 0.0
+    hits = 0
+    for group in alts:
+        if any(a in n for a in group):
+            s += 10
+            hits += 1
+        elif any(a in d for a in group):
+            s += 4
+            hits += 1
+    if alts and hits < len(alts) and s < 60:
+        return -1.0                   # no cubre toda la consulta
+    if p.is_aur:
+        s += min(math.log1p(p.popularity) * 2 + math.log1p(p.votes), 8)
+        if p.ood:
+            s -= 3
+    else:
+        s += 5
+    return s
+
+
+def build_command(p, helper):
+    if not p.is_aur:
+        return ["sudo", "pacman", "-S", p.name]
+    if helper:
+        return [helper, "-S", p.name]
+    return ["bash", "-c",
+            f"git clone https://aur.archlinux.org/{p.name}.git && cd {p.name} && makepkg -si"]
+
+
+def gather(args, tokens, query, apt_map):
+    syn = apt_map["synonyms"]
+    alts = alternatives(tokens, syn)
+    en_tokens = [syn.get(t, t) for t in tokens]
+    joined = "-".join(tokens)
+    apt_cands = translate_apt(tokens, query, apt_map)
+    if not apt_cands and len(tokens) == 1:
+        apt_cands = dynamic_apt(tokens[0], not (args.offline or args.repo_only))
+    found = {}
+
+    def merge(pk):
+        for p in pk:
+            found.setdefault(p.name, p)
+
+    if not args.aur_only:
+        longest = max(tokens, key=len)
+        merge(pacman_search(tokens))
+        if en_tokens != tokens:
+            merge(pacman_search(en_tokens))
+        if len(tokens) > 1:
+            merge(pacman_search([longest]))
+        for c in apt_cands:
+            merge([p for p in pacman_search([c]) if p.name == c])
+
+    if not args.repo_only and not args.offline:
+        try:
+            terms = {joined, max(en_tokens, key=len)} if len(tokens) > 1 else {en_tokens[0]}
+            for t in terms:
+                if len(t) >= 2:
+                    merge(aur_search(t))
+            missing = [c for c in apt_cands if c not in found]
+            merge(aur_info(missing))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            warn(f"AUR no disponible ({e}); solo repos oficiales")
+
+    inst = installed_set()
+    helper = detect_helper()
+    out = []
+    for p in found.values():
+        p.installed = p.installed or p.name in inst
+        p.score = score(p, joined, alts, apt_cands)
+        if p.score < 0:
+            continue
+        p.command = build_command(p, helper)
+        out.append(p)
+    out.sort(key=lambda p: (-p.score, p.is_aur, p.name))
+    return out[:args.n], helper
+
+
+# ---------------------------------------------------------------- salida
+
+class C:
+    on = False
+
+    @classmethod
+    def c(cls, code, s):
+        return f"\033[{code}m{s}\033[0m" if cls.on else s
+
+
+def cmd_str(cmd):
+    if cmd[:2] == ["bash", "-c"]:
+        return cmd[2]
+    return " ".join(cmd)
+
+
+def render(pkgs, helper):
+    if not pkgs:
+        print("Sin resultados.")
+        return
+    for i, p in enumerate(pkgs, 1):
+        src = C.c("35", p.source) if p.is_aur else C.c("32", p.source)
+        tags = []
+        if p.installed:
+            tags.append(C.c("36", "[instalado]"))
+        if p.via == "apt":
+            tags.append(C.c("33", "(equivalente apt)"))
+        if p.ood:
+            tags.append(C.c("31", "[desactualizado]"))
+        if p.is_aur:
+            tags.append(C.c("2", f"♥{p.votes}"))
+        print(f"{C.c('2', f'{i:>2}.')} {C.c('1', p.name)} {p.version} {src} {' '.join(tags)}")
+        if p.desc:
+            print(f"      {p.desc[:100]}")
+        print(f"      {C.c('2', '$')} {cmd_str(p.command)}")
+    if any(p.is_aur for p in pkgs) and not helper:
+        print(C.c("33", "\nNo hay helper AUR (paru/yay); se usa git + makepkg."))
+    if any(p.is_aur for p in pkgs):
+        print(C.c("2", "Los paquetes AUR no están auditados: revisa el PKGBUILD."))
+
+
+def pick(pkgs):
+    """Devuelve el paquete elegido o None."""
+    if shutil.which("fzf"):
+        lines = [f"{i}\t{p.name}\t{p.source}\t{p.desc[:80]}" for i, p in enumerate(pkgs)]
+        r = subprocess.run(
+            ["fzf", "--delimiter", "\t", "--with-nth", "2..", "--height", "40%",
+             "--reverse", "--prompt", "instalar> "],
+            input="\n".join(lines), text=True, stdout=subprocess.PIPE)
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        return pkgs[int(r.stdout.split("\t")[0])]
+    ans = input("Número a instalar (Enter para salir): ").strip()
+    if ans.isdigit() and 1 <= int(ans) <= len(pkgs):
+        return pkgs[int(ans) - 1]
+    return None
+
+
+def confirm_and_run(p, helper):
+    print(f"\nComando: {C.c('1', cmd_str(p.command))}")
+    while True:
+        opts = "[s/N" + ("/p=ver PKGBUILD" if p.is_aur and helper else "") + "] "
+        ans = input("¿Ejecutar? " + opts).strip().lower()
+        if ans == "p" and p.is_aur and helper:
+            r = run([helper, "-Gp", p.name])
+            pager = os.environ.get("PAGER", "less")
+            subprocess.run([pager], input=r.stdout, text=True)
+            continue
+        break
+    if ans in ("s", "si", "sí", "y", "yes"):
+        return subprocess.call(p.command)
+    print("Cancelado.")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(
+        prog="nameof",
+        description="Busca un paquete de Arch (pacman/AUR) por nombre, descripción o nombre de apt.")
+    ap.add_argument("query", nargs="+", help="nombre aproximado, descripción o paquete apt")
+    ap.add_argument("-n", type=int, default=8, help="máximo de resultados (8)")
+    ap.add_argument("--apt", action="store_true", help="tratar la consulta como nombre de apt")
+    ap.add_argument("--aur-only", action="store_true")
+    ap.add_argument("--repo-only", action="store_true")
+    ap.add_argument("--offline", action="store_true", help="no consultar el AUR")
+    ap.add_argument("--run", action="store_true", help="instalar el primer resultado (con confirmación)")
+    ap.add_argument("--no-run", action="store_true", help="solo mostrar comandos")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-color", action="store_true")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    C.on = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
+    if args.aur_only and args.repo_only:
+        warn("--aur-only y --repo-only son incompatibles")
+        return 2
+    query = " ".join(args.query).lower().strip()
+    tokens = query.split()
+    if not tokens:
+        return 2
+    apt_map = load_map()
+    pkgs, helper = gather(args, tokens, query, apt_map)
+
+    if args.json:
+        print(json.dumps([{**asdict(p), "command": cmd_str(p.command)} for p in pkgs],
+                         ensure_ascii=False, indent=2))
+        return 0
+
+    render(pkgs, helper)
+    if not pkgs or args.no_run or not tty:
+        return 0
+    try:
+        chosen = pkgs[0] if args.run else pick(pkgs)
+        if chosen:
+            return confirm_and_run(chosen, helper)
+    except (KeyboardInterrupt, EOFError):
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
